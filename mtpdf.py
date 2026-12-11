@@ -2,18 +2,25 @@
 # /// script
 # requires-python = ">=3.9"
 # dependencies = [
-#     "pymupdf",
+#     "pymupdf>=1.25.3",
 #     "pillow",
 #     "opencv-python-headless",
 # ]
 # ///
 """
-merge_to_pdf.py
+mtpdf.py  (MergeIntoPDF)
 
-Combine a folder of PDFs, images, videos, and XLSX spreadsheets into a
-single PDF, labeling each item with its original filename.
+Two modes, chosen automatically from the first argument:
 
-Layout rules:
+1. MERGE  (input is a folder)
+   Combine a folder of PDFs, images, videos, audio files and spreadsheets
+   into a single PDF, labeling each item with its original filename.
+
+2. SHRINK (input is a single .pdf file)
+   Reduce the size of an existing PDF whose weight comes from very
+   high-resolution images. Text and vector content are left untouched.
+
+Layout rules (merge mode):
   - EXIF orientation is respected first (so phone photos display right-side up).
   - Landscape images: scaled to fill the full page width.
   - Portrait images: placed at their natural size, centered, only shrunk
@@ -30,45 +37,49 @@ A table of contents is generated at the very front of the output,
 listing every successfully processed file with its starting page
 number, followed by real PDF bookmarks (sidebar outline) for navigation.
 
-Any file that fails to process is skipped (not fatal) and reported as a
-red warning on stdout, with a final summary at the end.
+Any file that fails to process is skipped (not fatal), its partial pages
+are rolled back, and it is reported as a red warning on stdout, with a
+final summary at the end.
 
-Reducing the output size (images and video frames only):
-  --image-scale PERCENT   Resample images to PERCENT of their original
-                          width/height before embedding (e.g. 50 keeps
-                          one quarter of the pixels).
-  --max-dpi DPI           Downsample only images whose effective resolution
-                          on the page exceeds DPI (e.g. 150).
-  --jpeg-quality 1-95     JPEG quality of the embedded images (default 92).
+Image compression (optional, lossy, off by default):
+  --compress {screen,ebook,print}   presets: 100 / 150 / 300 DPI
+  --max-dpi N                       cap image resolution at N DPI
+  --quality Q                       JPEG quality 1-100
 
-The page layout is always computed from the ORIGINAL image dimensions, so
-these options change the file size but never how things look on the page.
-When --image-scale and --max-dpi are combined, the stronger reduction wins.
-The output is also always saved with garbage collection and deflate
-compression. Embedded PDFs and converted spreadsheets are inserted as-is
-and are not affected by the image options.
+  In merge mode it applies to everything: images and video frames are
+  downscaled to the size they are actually drawn on the page, and images
+  inside the PDFs being merged are downsampled and recompressed. The page
+  layout is identical with or without compression.
+  Note: for images already inside a PDF, MuPDF downsamples in halving
+  steps, so the resulting resolution lands between the target and about
+  twice the target (e.g. a 590 DPI image with --max-dpi 150 ends at ~295
+  DPI). Images you embed directly (photos, video frames) are resized
+  exactly to the target.
+  In shrink mode it applies to the images inside the PDF. If no
+  compression option is given, the "ebook" preset is used. If the result
+  is not smaller than the original, no output file is written.
 
 Usage:
-    python3 merge_to_pdf.py /path/to/input_folder /path/to/output.pdf
-    python3 merge_to_pdf.py /path/to/input_folder /path/to/output.pdf \\
-        --max-dpi 150 --jpeg-quality 80
-    python3 merge_to_pdf.py /path/to/input_folder /path/to/output.pdf \\
-        --image-scale 50
+    ./mtpdf.py FOLDER OUTPUT.pdf [--compress ebook]
+    ./mtpdf.py BIG.pdf [SMALLER.pdf] [--max-dpi 150 --quality 75]
+    (or: uv run mtpdf.py ... / python3 mtpdf.py ...)
 
 Requires:
-    pip3 install pymupdf pillow opencv-python-headless
+    pip3 install "pymupdf>=1.25.3" pillow opencv-python-headless
     LibreOffice installed (for XLSX conversion): brew install --cask libreoffice
 """
 
 import argparse
-import sys
+import math
 import re
 import os
+import sys
 import tempfile
 import shutil
 import subprocess
+from collections import namedtuple
 
-import fitz  # PyMuPDF
+import pymupdf as fitz  # PyMuPDF
 from PIL import Image, ImageOps
 import cv2
 
@@ -77,21 +88,28 @@ MARGIN = 36
 LABEL_HEIGHT = 28
 FONT_SIZE = 11
 
-DEFAULT_JPEG_QUALITY = 92
-MAX_JPEG_QUALITY = 95  # Pillow advises against going above 95
-
-# Lanczos is the best-quality filter for downsampling. Pillow >= 9.1 exposes
-# it as Image.Resampling.LANCZOS; older versions only have Image.LANCZOS.
-RESAMPLE = getattr(Image, "Resampling", Image).LANCZOS
-
 IMAGE_EXTS = {".png", ".jpg", ".jpeg"}
-VIDEO_EXTS = {".mp4", ".mov", ".m4v", ".avi", ".mkv"}
+VIDEO_EXTS = {".mov", ".mp4", ".m4v", ".avi", ".mkv"}
 SPREADSHEET_EXTS = {".xlsx", ".xls", ".xlsm"}
 AUDIO_EXTS = {".qta"}
 PDF_EXT = ".pdf"
 
+# Compression: (max DPI, JPEG quality) per preset.
+Compression = namedtuple("Compression", "dpi quality")
+PRESETS = {
+    "screen": Compression(100, 60),
+    "ebook": Compression(150, 75),
+    "print": Compression(300, 85),
+}
+DEFAULT_DPI = 150
+DEFAULT_QUALITY = 75
+SHRINK_MODE_DEFAULT_PRESET = "ebook"
+MIN_RECOMMENDED_DPI = 100
+EMBED_JPEG_QUALITY = 92  # used for embedded images when not compressing
+
 # ANSI colors for stdout warnings.
 RED = "\033[91m"
+YELLOW = "\033[93m"
 BOLD = "\033[1m"
 RESET = "\033[0m"
 
@@ -107,6 +125,19 @@ SOFFICE_CANDIDATES = [
 def natural_key(s):
     """Sort key so 'file2' comes before 'file10'."""
     return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", s)]
+
+
+def human_size(num_bytes):
+    """Format a byte count like '12.3 MB'."""
+    size = float(num_bytes)
+    for unit in ("B", "KB", "MB", "GB"):
+        if size < 1024 or unit == "GB":
+            return f"{size:.0f} {unit}" if unit == "B" else f"{size:.1f} {unit}"
+        size /= 1024
+
+
+def warn(message):
+    print(f"{YELLOW}{BOLD}WARNING:{RESET}{YELLOW} {message}{RESET}")
 
 
 def wrap_text(text, fontname, fontsize, max_width):
@@ -241,12 +272,48 @@ def convert_xlsx_to_pdf(xlsx_path):
     return converted_path
 
 
+# --------------------------------------------------------------------------
+# Compression helpers
+# --------------------------------------------------------------------------
+
+def shrink_images(doc, compression):
+    """Downsample and recompress images above the DPI limit, in place.
+    Only images with a DPI above the limit are touched; vector content,
+    text and lower-resolution images are left alone."""
+    # PyMuPDF requires dpi_target < dpi_threshold, hence the +1.
+    doc.rewrite_images(
+        dpi_threshold=compression.dpi + 1,
+        dpi_target=compression.dpi,
+        quality=compression.quality,
+    )
+
+
+def downscale_to_dpi(img, draw_w, draw_h, max_dpi):
+    """Resize a PIL image so it has at most max_dpi pixels per inch when
+    drawn at draw_w x draw_h points. Never enlarges."""
+    target_w = max(1, math.ceil(draw_w / 72 * max_dpi))
+    target_h = max(1, math.ceil(draw_h / 72 * max_dpi))
+    if img.width <= target_w:
+        return img
+    return img.resize((target_w, target_h), Image.LANCZOS)
+
+
+def has_signature_fields(doc):
+    """Best-effort check for digital-signature form fields."""
+    try:
+        for page in doc:
+            for widget in page.widgets() or []:
+                if widget.field_type == fitz.PDF_WIDGET_TYPE_SIGNATURE:
+                    return True
+    except Exception:
+        pass
+    return False
+
+
 def load_image(src_path, is_video):
     """
-    Load an image (or first video frame) as a PIL Image, with correct EXIF
-    orientation applied (no forced rotation beyond that) and in RGB/L mode.
-    The returned image is at its ORIGINAL resolution: page layout is
-    computed from its size, and resizing for embedding happens afterwards.
+    Load an image (or first video frame), apply correct EXIF orientation
+    (no forced rotation beyond that) and return a PIL image (RGB or L).
     """
     if is_video:
         img = extract_first_frame(src_path)
@@ -259,36 +326,11 @@ def load_image(src_path, is_video):
     return img
 
 
-def compute_resize_factor(px_width, draw_width_pt, scale, max_dpi):
-    """
-    Work out by what factor (0 < f <= 1) the image's pixel dimensions
-    should be reduced before embedding.
-
-    scale:   user-requested factor (1.0 = no reduction).
-    max_dpi: if set, cap the effective resolution on the page at this value.
-             Effective dpi = pixels / (placed width in points / 72).
-    When both apply, the stronger reduction wins. Never enlarges.
-    """
-    factor = scale
-    if max_dpi:
-        max_px_width = (draw_width_pt / 72.0) * max_dpi
-        factor = min(factor, max_px_width / px_width)
-    return min(factor, 1.0)
-
-
-def save_for_embedding(img, factor, quality):
-    """Resample img by `factor` (if < 1), save it as a temp JPEG, and
-    return the temp file path."""
-    if factor < 1.0:
-        new_size = (
-            max(1, round(img.width * factor)),
-            max(1, round(img.height * factor)),
-        )
-        img = img.resize(new_size, RESAMPLE)
-
+def save_temp_jpeg(img, quality):
+    """Save a PIL image as a temp JPEG and return its path."""
     fd, temp_path = tempfile.mkstemp(suffix=".jpg", dir=TEMP_DIR)
     os.close(fd)
-    img.save(temp_path, "JPEG", quality=quality, optimize=True)
+    img.save(temp_path, "JPEG", quality=quality)
     return temp_path
 
 
@@ -310,10 +352,8 @@ def compute_placement(img_w, img_h, avail_w, avail_h):
     return draw_w, draw_h
 
 
-def add_image_page(out_doc, image_path, label, is_video=False,
-                   scale=1.0, max_dpi=None, quality=DEFAULT_JPEG_QUALITY):
+def add_image_page(out_doc, image_path, label, is_video=False, compression=None):
     img = load_image(image_path, is_video)
-    img_w, img_h = img.size  # ORIGINAL pixel size: drives the page layout
 
     page = out_doc.new_page(width=PAGE_WIDTH, height=PAGE_HEIGHT)
     label_text = f"{label} (primo fotogramma)" if is_video else label
@@ -326,51 +366,62 @@ def add_image_page(out_doc, image_path, label, is_video=False,
     caption_reserve = 70 if is_video else 0
     avail_h = PAGE_HEIGHT - img_top - MARGIN - caption_reserve
 
-    # Placement uses the original dimensions, so the page looks identical
-    # no matter how many pixels we end up embedding.
-    draw_w, draw_h = compute_placement(img_w, img_h, avail_w, avail_h)
+    # Layout is computed from the ORIGINAL pixel size, so the page looks
+    # the same whether or not compression is on.
+    draw_w, draw_h = compute_placement(img.width, img.height, avail_w, avail_h)
     x0 = MARGIN + (avail_w - draw_w) / 2
     y0 = img_top + (avail_h - draw_h) / 2
     rect = fitz.Rect(x0, y0, x0 + draw_w, y0 + draw_h)
 
-    factor = compute_resize_factor(img_w, draw_w, scale, max_dpi)
-    prepared_path = save_for_embedding(img, factor, quality)
-    page.insert_image(rect, filename=prepared_path)
+    if compression:
+        img = downscale_to_dpi(img, draw_w, draw_h, compression.dpi)
+        quality = compression.quality
+    else:
+        quality = EMBED_JPEG_QUALITY
+
+    page.insert_image(rect, filename=save_temp_jpeg(img, quality))
 
     if is_video:
         caption_y = img_top + avail_h + 12
         add_video_caption(page, caption_y)
 
 
-def add_pdf_with_title(out_doc, pdf_path, label):
-    title_page = out_doc.new_page(width=PAGE_WIDTH, height=PAGE_HEIGHT)
-    label_height = add_label(title_page, label)
-
-    big_fontsize = 16
-    max_width = PAGE_WIDTH - 2 * MARGIN
-    big_lines = wrap_text(
-        f"Contenuto di: {label}", "helv", big_fontsize, max_width)
-    big_line_height = big_fontsize * 1.3
-
-    # Vertically center the (possibly multiline) big text in the space
-    # below the header label.
-    block_height = len(big_lines) * big_line_height
-    top_bound = MARGIN + label_height + 20
-    bottom_bound = PAGE_HEIGHT - MARGIN
-    start_y = top_bound + max(0, (bottom_bound - top_bound - block_height) / 2)
-
-    cursor_y = start_y
-    for line in big_lines:
-        title_page.insert_text(
-            (MARGIN, cursor_y),
-            line,
-            fontsize=big_fontsize,
-            fontname="helv",
-            color=(0, 0, 0),
-        )
-        cursor_y += big_line_height
-
+def add_pdf_with_title(out_doc, pdf_path, label, compression=None):
     with fitz.open(pdf_path) as src:
+        if src.needs_pass:
+            raise RuntimeError(
+                "PDF is password-protected; remove the password first")
+        if compression:
+            shrink_images(src, compression)
+
+        title_page = out_doc.new_page(width=PAGE_WIDTH, height=PAGE_HEIGHT)
+        label_height = add_label(title_page, label)
+
+        big_fontsize = 16
+        max_width = PAGE_WIDTH - 2 * MARGIN
+        big_lines = wrap_text(
+            f"Contenuto di: {label}", "helv", big_fontsize, max_width)
+        big_line_height = big_fontsize * 1.3
+
+        # Vertically center the (possibly multiline) big text in the space
+        # below the header label.
+        block_height = len(big_lines) * big_line_height
+        top_bound = MARGIN + label_height + 20
+        bottom_bound = PAGE_HEIGHT - MARGIN
+        start_y = top_bound + \
+            max(0, (bottom_bound - top_bound - block_height) / 2)
+
+        cursor_y = start_y
+        for line in big_lines:
+            title_page.insert_text(
+                (MARGIN, cursor_y),
+                line,
+                fontsize=big_fontsize,
+                fontname="helv",
+                color=(0, 0, 0),
+            )
+            cursor_y += big_line_height
+
         out_doc.insert_pdf(src)
 
 
@@ -592,85 +643,20 @@ def add_page_numbers(doc):
         )
 
 
-def format_size(num_bytes):
-    """Human-readable file size."""
-    size = float(num_bytes)
-    for unit in ("B", "KB", "MB", "GB"):
-        if size < 1024 or unit == "GB":
-            return f"{size:.0f} {unit}" if unit == "B" else f"{size:.1f} {unit}"
-        size /= 1024
+# --------------------------------------------------------------------------
+# Modes
+# --------------------------------------------------------------------------
 
-
-def parse_args():
-    parser = argparse.ArgumentParser(
-        description=(
-            "Merge a folder of PDFs, images, videos, spreadsheets and audio "
-            "files into a single labeled PDF."
-        ),
-        epilog=(
-            "Size options only affect images and video frames. PDFs and "
-            "converted spreadsheets are inserted as-is."
-        ),
-    )
-    parser.add_argument(
-        "input_folder", help="folder containing the files to merge")
-    parser.add_argument("output", help="path of the PDF to create")
-    parser.add_argument(
-        "--image-scale", type=float, default=100, metavar="PERCENT",
-        help=(
-            "resize images and video frames to PERCENT of their original "
-            "width/height before embedding (e.g. 50 keeps a quarter of the "
-            "pixels). Page layout is unaffected. Default: 100 (no resizing)."
-        ),
-    )
-    parser.add_argument(
-        "--max-dpi", type=float, default=None, metavar="DPI",
-        help=(
-            "downsample images whose effective resolution on the page "
-            "exceeds DPI (e.g. 150 for screen/office use, 300 for print). "
-            "Images at or below DPI are left alone. Default: no cap."
-        ),
-    )
-    parser.add_argument(
-        "--jpeg-quality", type=int, default=DEFAULT_JPEG_QUALITY,
-        metavar=f"1-{MAX_JPEG_QUALITY}",
-        help=(
-            "JPEG quality of embedded images; 80-85 is usually visually "
-            f"indistinguishable and much smaller. Default: {DEFAULT_JPEG_QUALITY}."
-        ),
-    )
-    args = parser.parse_args()
-
-    if not (0 < args.image_scale <= 100):
-        parser.error("--image-scale must be greater than 0 and at most 100")
-    if args.max_dpi is not None and args.max_dpi <= 0:
-        parser.error("--max-dpi must be greater than 0")
-    if not (1 <= args.jpeg_quality <= MAX_JPEG_QUALITY):
-        parser.error(
-            f"--jpeg-quality must be between 1 and {MAX_JPEG_QUALITY}")
-
-    return args
-
-
-def main():
-    args = parse_args()
-
-    input_folder = args.input_folder
-    output_path = args.output
-    scale = args.image_scale / 100.0
-    max_dpi = args.max_dpi
-    quality = args.jpeg_quality
-
-    if not os.path.isdir(input_folder):
-        print(f"Error: {input_folder} is not a folder")
-        sys.exit(1)
-
+def run_merge(input_folder, output_path, compression):
     all_exts = IMAGE_EXTS | VIDEO_EXTS | SPREADSHEET_EXTS | AUDIO_EXTS | {
         PDF_EXT}
+    output_abs = os.path.abspath(output_path)
     files = [
         f for f in os.listdir(input_folder)
         if os.path.splitext(f)[1].lower() in all_exts
         and not f.startswith(".")
+        # don't re-ingest a previous output that lives in the same folder
+        and os.path.abspath(os.path.join(input_folder, f)) != output_abs
     ]
     files.sort(key=natural_key)
 
@@ -679,14 +665,6 @@ def main():
         sys.exit(1)
 
     print(f"Found {len(files)} files. Merging...")
-    if scale < 1.0 or max_dpi:
-        parts = []
-        if scale < 1.0:
-            parts.append(f"image scale {args.image_scale:g}%")
-        if max_dpi:
-            parts.append(f"max {max_dpi:g} dpi")
-        parts.append(f"JPEG quality {quality}")
-        print("Image reduction: " + ", ".join(parts))
 
     content_doc = fitz.open()
     toc_doc = None
@@ -702,25 +680,26 @@ def main():
             start_idx = content_doc.page_count
             try:
                 if ext == PDF_EXT:
-                    add_pdf_with_title(content_doc, path, fname)
+                    add_pdf_with_title(content_doc, path, fname, compression)
                 elif ext in IMAGE_EXTS:
-                    add_image_page(content_doc, path, fname, is_video=False,
-                                   scale=scale, max_dpi=max_dpi, quality=quality)
+                    add_image_page(content_doc, path, fname,
+                                   False, compression)
                 elif ext in VIDEO_EXTS:
-                    add_image_page(content_doc, path, fname, is_video=True,
-                                   scale=scale, max_dpi=max_dpi, quality=quality)
+                    add_image_page(content_doc, path, fname, True, compression)
                 elif ext in SPREADSHEET_EXTS:
                     converted_pdf = convert_xlsx_to_pdf(path)
-                    add_pdf_with_title(content_doc, converted_pdf, fname)
+                    add_pdf_with_title(
+                        content_doc, converted_pdf, fname, compression)
                 elif ext in AUDIO_EXTS:
                     add_audio_placeholder_page(content_doc, fname)
                 entries.append((fname, start_idx))
             except Exception as e:
-                # Drop any half-built pages so a failed file leaves no
-                # stray pages behind (they would break the TOC numbering).
+                # Roll back any pages this file added before failing, so
+                # TOC page numbers and bookmarks stay correct.
                 if content_doc.page_count > start_idx:
                     content_doc.delete_pages(
-                        start_idx, content_doc.page_count - 1)
+                        from_page=start_idx, to_page=content_doc.page_count - 1
+                    )
                 failures.append((fname, str(e)))
                 print(f"{RED}{BOLD}WARNING: failed to process '{fname}': {e}{RESET}")
 
@@ -745,13 +724,18 @@ def main():
                 pass  # bookmarks are a bonus; don't fail the whole run over them
 
         add_page_numbers(final_doc)
-        # garbage=4 drops unused objects and merges duplicates; deflate
-        # compresses streams that aren't already compressed.
+        # Lossless: drop unused objects and compress streams.
         final_doc.save(output_path, garbage=4, deflate=True)
-        print(
-            f"\nDone. Saved combined PDF to: {output_path} "
-            f"({format_size(os.path.getsize(output_path))})"
-        )
+        print(f"\nDone. Saved combined PDF to: {output_path}")
+
+        out_size = os.path.getsize(output_path)
+        if compression:
+            in_size = sum(os.path.getsize(os.path.join(input_folder, f))
+                          for f in files)
+            print(
+                f"Size: {human_size(out_size)} (inputs totalled {human_size(in_size)})")
+        else:
+            print(f"Size: {human_size(out_size)}")
 
         if failures:
             print(
@@ -766,6 +750,168 @@ def main():
             toc_doc.close()
         if final_doc is not None:
             final_doc.close()
+
+
+def run_shrink(input_pdf, output_path, compression):
+    """Standalone mode: shrink the images inside a single existing PDF."""
+    if os.path.abspath(input_pdf) == os.path.abspath(output_path):
+        print("Error: output must be a different file from the input.")
+        sys.exit(1)
+
+    before = os.path.getsize(input_pdf)
+    tmp_path = os.path.join(TEMP_DIR, "shrunk.pdf")
+    print(f"Shrinking {os.path.basename(input_pdf)} ({human_size(before)})...")
+
+    with fitz.open(input_pdf) as doc:
+        if doc.needs_pass:
+            print(f"{RED}{BOLD}Error:{RESET}{RED} the PDF is password-protected; "
+                  f"remove the password first.{RESET}")
+            sys.exit(1)
+        if has_signature_fields(doc):
+            warn("this PDF has signature fields; if it is digitally signed, "
+                 "the signature will be invalidated in the output.")
+        shrink_images(doc, compression)
+        doc.save(tmp_path, garbage=4, deflate=True)
+
+    after = os.path.getsize(tmp_path)
+    if after >= before:
+        print(
+            f"{YELLOW}No gain: result is {human_size(after)} vs original "
+            f"{human_size(before)}. The size probably comes from fonts, embedded "
+            f"files or images already below {compression.dpi} DPI. "
+            f"Nothing written; original kept.{RESET}"
+        )
+        return
+
+    shutil.move(tmp_path, output_path)
+    saved = 100 * (before - after) / before
+    print(
+        f"Done. {human_size(before)} -> {human_size(after)} "
+        f"(-{saved:.0f}%). Saved to: {output_path}"
+    )
+
+
+# --------------------------------------------------------------------------
+# CLI
+# --------------------------------------------------------------------------
+
+def quality_arg(value):
+    q = int(value)
+    if not 1 <= q <= 100:
+        raise argparse.ArgumentTypeError("quality must be between 1 and 100")
+    return q
+
+
+def dpi_arg(value):
+    d = int(value)
+    if d < 1:
+        raise argparse.ArgumentTypeError("DPI must be a positive integer")
+    return d
+
+
+def resolve_compression(args, default_preset=None):
+    """Turn CLI flags into a Compression tuple, or None for no compression."""
+    nothing_given = (
+        args.compress is None and args.max_dpi is None and args.quality is None
+    )
+    if nothing_given:
+        if default_preset is None:
+            return None
+        args.compress = default_preset
+
+    if args.compress:
+        dpi, quality = PRESETS[args.compress]
+    else:
+        dpi, quality = DEFAULT_DPI, DEFAULT_QUALITY
+    if args.max_dpi is not None:
+        dpi = args.max_dpi
+    if args.quality is not None:
+        quality = args.quality
+    return Compression(dpi, quality)
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        prog="mtpdf.py",
+        description=(
+            "Merge a folder of PDFs/images/videos/spreadsheets into one PDF, "
+            "or shrink the images inside a single existing PDF."
+        ),
+        epilog=(
+            "Image compression is lossy and off by default in merge mode. "
+            "In shrink mode (input is a .pdf file) the 'ebook' preset is used "
+            "when no compression option is given."
+        ),
+    )
+    parser.add_argument(
+        "input",
+        help="folder to merge, or a single .pdf file to shrink",
+    )
+    parser.add_argument(
+        "output",
+        nargs="?",
+        help="output PDF (required when merging; when shrinking, "
+             "defaults to <input>_compressed.pdf)",
+    )
+    parser.add_argument(
+        "--compress",
+        choices=sorted(PRESETS, key=lambda k: PRESETS[k].dpi),
+        help="preset: screen = 100 DPI / q60, ebook = 150 DPI / q75, "
+             "print = 300 DPI / q85",
+    )
+    parser.add_argument(
+        "--max-dpi",
+        type=dpi_arg,
+        metavar="N",
+        help=f"cap image resolution at N DPI (default {DEFAULT_DPI} if no preset)",
+    )
+    parser.add_argument(
+        "--quality",
+        type=quality_arg,
+        metavar="Q",
+        help=f"JPEG quality 1-100 (default {DEFAULT_QUALITY} if no preset)",
+    )
+    return parser
+
+
+def main():
+    parser = build_parser()
+    args = parser.parse_args()
+
+    input_path = args.input
+    shrink_mode = os.path.isfile(input_path)
+
+    if shrink_mode:
+        if os.path.splitext(input_path)[1].lower() != PDF_EXT:
+            parser.error("a single input file must be a .pdf")
+        compression = resolve_compression(args, SHRINK_MODE_DEFAULT_PRESET)
+    elif os.path.isdir(input_path):
+        if not args.output:
+            parser.error("output PDF is required when the input is a folder")
+        compression = resolve_compression(args)
+    else:
+        print(f"Error: {input_path} is not a folder or a PDF file")
+        sys.exit(1)
+
+    if compression:
+        if not hasattr(fitz.Document, "rewrite_images"):
+            print("Error: compression needs PyMuPDF >= 1.25.3 "
+                  "(pip3 install -U pymupdf)")
+            sys.exit(1)
+        print(f"Image compression: max {compression.dpi} DPI, "
+              f"JPEG quality {compression.quality}")
+        if compression.dpi < MIN_RECOMMENDED_DPI:
+            warn(f"below {MIN_RECOMMENDED_DPI} DPI, scanned text may become "
+                 f"hard to read.")
+
+    try:
+        if shrink_mode:
+            stem = os.path.splitext(input_path)[0]
+            output_path = args.output or f"{stem}_compressed.pdf"
+            run_shrink(input_path, output_path, compression)
+        else:
+            run_merge(input_path, args.output, compression)
+    finally:
         shutil.rmtree(TEMP_DIR, ignore_errors=True)
 
 
